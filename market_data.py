@@ -63,6 +63,12 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col_name: str, col_type
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
 
 
+def is_normal_ws_expired(exc: Exception) -> bool:
+    """识别 Hyperliquid 服务端正常的 1000 (OK) Expired 连接轮换，避免误按 3 秒异常退避拉长 TWAP 盲区。"""
+    text = str(exc)
+    return ("1000" in text) and ("Expired" in text)
+
+
 # ============================================================
 # 2. 唯一 SQLite 建表与磁带写入层（完全兼容既有回放 schema）
 # ============================================================
@@ -286,6 +292,7 @@ class LiveMarketFeed:
     - 订阅 activeAssetCtx (标的永续 markPx)、outcomeMetaUpdates、活跃市场 Yes 侧 l2Book (#<id>0)
     - 每约 25s 发送 WS ping
     - 定期同步活跃市场，对新订阅与断线重连后的市场立即 REST 补拉 l2Book 快照
+    - 区分服务端正常的 1000 (OK) Expired 轮换（0.5s 快速重连）与异常断线（3.0s 退避）
     - 同时写入可选的 MarketTapeWriter (SQLite) 并向调用方派发行情与心跳回调
     """
 
@@ -300,6 +307,7 @@ class LiveMarketFeed:
         ping_interval_sec: float = 25.0,
         recv_timeout_sec: float = 5.0,
         reconnect_delay_sec: float = 3.0,
+        expired_reconnect_delay_sec: float = 0.5,
         tape_writer: Optional[MarketTapeWriter] = None,
         auto_settle_tape: bool = True,
         fetch_markets_fn: Optional[Callable[..., Sequence[Any]]] = None,
@@ -321,6 +329,7 @@ class LiveMarketFeed:
         self.ping_interval_sec = ping_interval_sec
         self.recv_timeout_sec = recv_timeout_sec
         self.reconnect_delay_sec = reconnect_delay_sec
+        self.expired_reconnect_delay_sec = expired_reconnect_delay_sec
         self.tape_writer = tape_writer
         self.auto_settle_tape = auto_settle_tape
 
@@ -400,7 +409,6 @@ class LiveMarketFeed:
                                     subscribed_coins.add(yes_coin)
                                     newly_subscribed.append(m)
 
-                            # 先通知调用方更新市场集合，再补拉 REST 快照，确保调用方先认识市场再收盘口
                             await _maybe_call(on_markets, markets, newly_subscribed)
 
                             for m in newly_subscribed:
@@ -420,7 +428,7 @@ class LiveMarketFeed:
                                         recv_ts=recv_ts,
                                         exchange_ts=exch_ts,
                                         source="rest",
-                                        tape_ts=recv_ts,  # REST 快照 ts 保持本机时间约定
+                                        tape_ts=recv_ts,
                                     )
                                     if self.tape_writer is not None:
                                         self.tape_writer.write_book(ev, immediate_commit=True)
@@ -507,8 +515,13 @@ class LiveMarketFeed:
                     if is_stopping():
                         break
                     await _maybe_call(on_disconnect, exc)
-                    if self.reconnect_delay_sec > 0:
-                        await asyncio.sleep(self.reconnect_delay_sec)
+                    delay = (
+                        self.expired_reconnect_delay_sec
+                        if is_normal_ws_expired(exc)
+                        else self.reconnect_delay_sec
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
         finally:
             if self.tape_writer is not None:
                 self.tape_writer.flush()
