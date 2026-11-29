@@ -83,16 +83,16 @@ class StrategyConfig:
     max_trades_per_market: int = 1
     daily_drawdown_limit: float = 0.08
 
+    # 可选点差过滤上限（默认 None 关闭，保持现行交易逻辑不变；供多日磁带离线对照验证）
+    max_entry_spread: Optional[float] = None
+
 
 # ============================================================
 # 2. HyperCore HIP-4 元数据与订单簿解析器
 # ============================================================
 
-# Outcome 前端使用的市场查询。HIP-4 outcomeMeta 本身没有 template:binaryPrice 的周期字段。
-# 已核对：POST 这个地址，body {"outcome_ids":[...]}，返回 metadata.period / metadata.category。
 OUTCOME_MARKET_LOOKUP_URL = "https://o1.outcome.xyz/api/v1/markets/lookup"
 
-# outcome id -> metadata.period。None 表示查询成功但没有周期，避免每个轮询都再打一次。
 _outcome_period_cache: Dict[str, Optional[str]] = {}
 
 
@@ -122,10 +122,7 @@ def parse_utc_expiry(expiry_str: str) -> Optional[float]:
 
 
 def _price_binary_terms(item: dict, desc_meta: Dict[str, str]) -> Optional[Tuple[str, str, str]]:
-    """返回 (标的, 行权价文本, 到期文本)。不是二元价格盘则返回 None。
-
-    priceTouch / scalarPrice / priceBucket 不在这里面。
-    """
+    """返回 (标的, 行权价文本, 到期文本)。不是二元价格盘则返回 None。"""
     if desc_meta.get("class") == "priceBinary":
         return (
             desc_meta.get("underlying", ""),
@@ -142,12 +139,7 @@ def _price_binary_terms(item: dict, desc_meta: Dict[str, str]) -> Optional[Tuple
 
 
 def contract_period(desc_meta: Dict[str, str], outcome_id: str, period_by_outcome_id: Optional[Dict[str, str]]) -> str:
-    """合约周期。不读取 seconds。
-
-    描述里的 period: 是 HIP-4 重复盘的周期（如 15m、1d），有它就用它。
-    template:binaryPrice 没有这个字段。周期只来自 Outcome lookup 的 metadata.period
-    （实盘 BTC 盘是 15m）。seconds 在 binaryPrice 模板里是结算 TWAP 的秒数。
-    """
+    """合约周期。不读取 seconds。"""
     explicit = (desc_meta.get("period") or "").strip()
     if explicit:
         return explicit
@@ -230,7 +222,6 @@ def select_outcome_markets(
 
 
 def _template_binary_ids_for_lookup(outcomes: List[dict], underlying: Optional[str]) -> List[int]:
-    """没有 period: 的 template:binaryPrice，才需要向 Outcome 查 metadata.period。"""
     want = underlying.upper() if underlying else ""
     ids: List[int] = []
     for item in outcomes:
@@ -249,11 +240,6 @@ def _template_binary_ids_for_lookup(outcomes: List[dict], underlying: Optional[s
 
 
 def lookup_outcome_periods(outcome_ids: List[int], timeout: float = 12.0) -> Dict[str, Optional[str]]:
-    """向 Outcome lookup 取 metadata.period。
-
-    返回的值是周期字符串，或 None（这条盘在响应里，但没有 period）。
-    响应里没有的 id 不会出现在结果里。不读取描述中的 seconds。
-    """
     found: Dict[str, Optional[str]] = {}
     if not outcome_ids:
         return found
@@ -296,10 +282,7 @@ def fetch_outcome_markets(
     only_active: bool = True,
     now_ts: Optional[float] = None,
 ) -> List[OutcomeMarket]:
-    """拉取 outcomeMeta，并按标的和合约周期筛选二元价格盘。
-
-    默认周期仍是 15m。template:binaryPrice 的 seconds 不参与周期判断。
-    """
+    """拉取 outcomeMeta，并按标的和合约周期筛选二元价格盘。"""
     url = ENDPOINTS[network]["rest"]
     resp = requests.post(url, json={"type": "outcomeMeta"}, timeout=12)
     resp.raise_for_status()
@@ -538,7 +521,7 @@ def decompose_slippage(fill_vwap: float, sig_q: SideQuote, exec_q: SideQuote) ->
 
 
 # ============================================================
-# 3. SQLite 影子录制层（经由共享采集层 market_data 驱动）
+# 3. SQLite 影子录制层与 TWAP 计算/质量检验
 # ============================================================
 
 def compute_strict_twap(
@@ -554,12 +537,10 @@ def compute_strict_twap(
         return None
 
     ticks_sorted = sorted(ticks, key=lambda x: x[0])
-    # 过滤掉 >= window_end 的点（权重为 0）
     valid = [(t, p) for t, p in ticks_sorted if t < window_end]
     if not valid:
         return None
 
-    # 若窗口开始前已有最近一笔 markPx，将其作为 window_start 处的初始状态
     before = [x for x in valid if x[0] <= window_start]
     inside = [x for x in valid if x[0] > window_start]
 
@@ -583,6 +564,43 @@ def compute_strict_twap(
     if total_dur <= 0:
         return None
     return weighted_sum / total_dur
+
+
+def compute_twap_quality(
+    ticks: List[Tuple[float, float]],
+    window_start: float,
+    window_end: float,
+) -> dict:
+    """统计 [window_start, window_end) 60s TWAP 窗口内的采样完整度，用于识别断线造成的压线失真。"""
+    if window_end <= window_start:
+        return {"twap_tick_count": 0, "twap_max_gap_sec": None, "twap_has_pre_anchor": 0}
+
+    valid = sorted([(t, p) for t, p in ticks if t < window_end], key=lambda x: x[0])
+    before = [t for t, _ in valid if t <= window_start]
+    inside = [t for t, _ in valid if t > window_start]
+
+    points: List[float] = []
+    if before:
+        points.append(window_start)
+    points.extend(inside)
+
+    if not points:
+        return {
+            "twap_tick_count": 0,
+            "twap_max_gap_sec": round(window_end - window_start, 2),
+            "twap_has_pre_anchor": 0,
+        }
+
+    gaps = [points[0] - window_start]
+    for i in range(len(points) - 1):
+        gaps.append(points[i + 1] - points[i])
+    gaps.append(window_end - points[-1])
+
+    return {
+        "twap_tick_count": len(inside),
+        "twap_max_gap_sec": round(max(gaps), 2),
+        "twap_has_pre_anchor": int(bool(before)),
+    }
 
 
 async def record_live_data(
@@ -620,7 +638,7 @@ async def record_live_data(
             )
 
     def handle_disconnect(exc: Exception):
-        print(f"[Recorder] WS 断开或异常 ({exc})，3 秒后重连并补拉盘口快照...")
+        print(f"[Recorder] WS 断开或异常 ({exc})，准备重连并补拉盘口快照...")
 
     feed = LiveMarketFeed(
         network=network,
@@ -631,6 +649,7 @@ async def record_live_data(
         ping_interval_sec=25.0,
         recv_timeout_sec=5.0,
         reconnect_delay_sec=3.0,
+        expired_reconnect_delay_sec=0.5,
         tape_writer=writer,
         auto_settle_tape=True,
         fetch_markets_fn=fetch_outcome_markets,
@@ -732,6 +751,15 @@ class EvaluationDecision:
     fair_prob: Optional[float] = None
     top_ask: Optional[float] = None
     expected_edge: Optional[float] = None
+    up_spread: Optional[float] = None
+    down_spread: Optional[float] = None
+    # 剥离 HALTED_DRAWDOWN / MAX_TRADES_REACHED / ORDER_IN_FLIGHT 后的纯模型+盘口影子信号
+    shadow_would_trade: bool = False
+    shadow_side: str = ""
+    shadow_ask: Optional[float] = None
+    shadow_edge: Optional[float] = None
+    shadow_spread: Optional[float] = None
+    shadow_filter_reason: str = ""
 
 
 class HIP4AsianBinaryStrategy:
@@ -782,7 +810,6 @@ class HIP4AsianBinaryStrategy:
             self.halted_peak_equity = round(self.peak_equity, 4)
             self.halted_equity = round(float(equity), 4)
             self.halted_drawdown_pct = round(dd * 100.0, 3)
-            # 必须走 stdout print 以便随进程重定向写入 runtime.log，不另建 logger
             print(
                 f"[Risk] HALT_DRAWDOWN ts={self.halted_at_utc} "
                 f"peak_equity={self.halted_peak_equity:.4f} "
@@ -829,11 +856,9 @@ class HIP4AsianBinaryStrategy:
             p = 1.0 if ref > strike else 0.0
             return p, p, 0.0
 
-        # 情况 A：尚未进入最后 60 秒 TWAP 窗口
         if tau_sec > 60.0 or acc_twap is None:
-            tau_eff_sec = max(1.0, tau_sec - 40.0)  # (tau - 60) + 60/3
+            tau_eff_sec = max(1.0, tau_sec - 40.0)
             eff_strike = strike
-        # 情况 B：已进入 [expiry-60s, expiry) 锁定窗口
         else:
             w_rem = tau_sec / 60.0
             w_done = 1.0 - w_rem
@@ -906,6 +931,52 @@ class HIP4AsianBinaryStrategy:
         book_stale = book_age_ms > self.stale_book_ms
         used_before = self.market_trades.get(market.outcome_id, 0)
 
+        # 独立计算「剥离 halt / 单场额度 / 在途拦截」的纯模型+盘口影子信号，便于观测 0-300s 与 Mid 真实机会
+        shadow_would_trade = False
+        shadow_side = ""
+        shadow_ask: Optional[float] = None
+        shadow_edge: Optional[float] = None
+        shadow_spread: Optional[float] = None
+        shadow_reason = "SIGNAL_TRIGGERED"
+
+        if tau_sec < self.cfg.min_tau_sec:
+            shadow_reason = "TAU_TOO_SMALL"
+        elif tau_sec > self.cfg.max_tau_sec:
+            shadow_reason = "TAU_TOO_LARGE"
+        elif not yes_bids and not yes_asks:
+            shadow_reason = "EMPTY_BOOK"
+        else:
+            s_edge_pass = []
+            if edge_up is not None and edge_up > active_min_edge:
+                s_edge_pass.append(("UP", edge_up, up_q.ask, p_up, up_q.spread))
+            if edge_down is not None and edge_down > active_min_edge:
+                s_edge_pass.append(("DOWN", edge_down, down_q.ask, p_down, down_q.spread))
+
+            if not s_edge_pass:
+                shadow_reason = "EDGE_BELOW_THRESHOLD"
+            else:
+                s_edge_pass.sort(key=lambda x: x[1], reverse=True)
+                s_band_pass = [
+                    c for c in s_edge_pass
+                    if c[2] is not None and (self.cfg.min_entry_price <= c[2] <= self.cfg.max_entry_price)
+                ]
+                if not s_band_pass:
+                    shadow_reason = "PRICE_OUT_OF_BAND"
+                else:
+                    s_spread_pass = (
+                        [
+                            c for c in s_band_pass
+                            if c[4] is not None and c[4] <= self.cfg.max_entry_spread
+                        ]
+                        if self.cfg.max_entry_spread is not None
+                        else s_band_pass
+                    )
+                    if not s_spread_pass:
+                        shadow_reason = "SPREAD_TOO_WIDE"
+                    else:
+                        shadow_would_trade = True
+                        shadow_side, shadow_edge, shadow_ask, _, shadow_spread = s_spread_pass[0]
+
         def make_reject(
             reason: str,
             k_full: Optional[float] = None,
@@ -947,6 +1018,14 @@ class HIP4AsianBinaryStrategy:
                 target_risk_pct=t_risk,
                 kelly_capped=k_cap,
                 target_usdc=t_usdc,
+                up_spread=up_q.spread,
+                down_spread=down_q.spread,
+                shadow_would_trade=shadow_would_trade,
+                shadow_side=shadow_side,
+                shadow_ask=shadow_ask,
+                shadow_edge=shadow_edge,
+                shadow_spread=shadow_spread,
+                shadow_filter_reason=shadow_reason,
             )
 
         if self.halted:
@@ -964,9 +1043,9 @@ class HIP4AsianBinaryStrategy:
 
         edge_pass = []
         if edge_up is not None and edge_up > active_min_edge:
-            edge_pass.append(("UP", edge_up, up_q.ask, p_up))
+            edge_pass.append(("UP", edge_up, up_q.ask, p_up, up_q.spread))
         if edge_down is not None and edge_down > active_min_edge:
-            edge_pass.append(("DOWN", edge_down, down_q.ask, p_down))
+            edge_pass.append(("DOWN", edge_down, down_q.ask, p_down, down_q.spread))
 
         if not edge_pass:
             return make_reject("EDGE_BELOW_THRESHOLD")
@@ -979,7 +1058,16 @@ class HIP4AsianBinaryStrategy:
         if not band_pass:
             return make_reject("PRICE_OUT_OF_BAND")
 
-        side, edge, top_ask, fair_p = band_pass[0]
+        if self.cfg.max_entry_spread is not None:
+            spread_pass = [
+                c for c in band_pass
+                if c[4] is not None and c[4] <= self.cfg.max_entry_spread
+            ]
+            if not spread_pass:
+                return make_reject("SPREAD_TOO_WIDE")
+            band_pass = spread_pass
+
+        side, edge, top_ask, fair_p, _ = band_pass[0]
 
         kelly_full = edge / max(1e-6, (net_payout - top_ask))
         kelly_scaled = self.cfg.kelly_fraction * kelly_full
@@ -1034,6 +1122,14 @@ class HIP4AsianBinaryStrategy:
             fair_prob=fair_p,
             top_ask=top_ask,
             expected_edge=edge,
+            up_spread=up_q.spread,
+            down_spread=down_q.spread,
+            shadow_would_trade=shadow_would_trade,
+            shadow_side=shadow_side,
+            shadow_ask=shadow_ask,
+            shadow_edge=shadow_edge,
+            shadow_spread=shadow_spread,
+            shadow_filter_reason=shadow_reason,
         )
 
     def evaluate(
@@ -1166,6 +1262,7 @@ def main():
     p_bt.add_argument("--network", choices=["mainnet", "testnet"], default="mainnet")
     p_bt.add_argument("--latency-ms", type=int, default=300)
     p_bt.add_argument("--max-slippage", type=float, default=0.008)
+    p_bt.add_argument("--max-entry-spread", type=float, default=None, help="可选买卖价差上限（默认不限制）")
     p_bt.add_argument("--stale-book-ms", type=float, default=5000.0)
     p_bt.add_argument("--equity", type=float, default=1000.0)
     p_bt.add_argument("--settlement-fee", type=float, default=0.0007)
@@ -1181,7 +1278,11 @@ def main():
     elif args.cmd == "record":
         asyncio.run(record_live_data(args.network, args.underlying, args.period, args.db, args.minutes))
     elif args.cmd == "backtest":
-        cfg = StrategyConfig(initial_equity=args.equity, settlement_fee_rate=args.settlement_fee)
+        cfg = StrategyConfig(
+            initial_equity=args.equity,
+            settlement_fee_rate=args.settlement_fee,
+            max_entry_spread=args.max_entry_spread,
+        )
         summary = run_replay_backtest(
             args.db,
             cfg,

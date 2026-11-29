@@ -30,6 +30,7 @@ from outcome_hip4_engine import (
     SideQuote,
     StrategyConfig,
     compute_strict_twap,
+    compute_twap_quality,
     decompose_slippage,
     extract_side_quote,
     fetch_l2_book_rest,
@@ -214,11 +215,11 @@ def write_csv_snapshot(path: Path, fieldnames: List[str], rows: List[dict]):
 
 
 # ============================================================
-# 3. 决策采样节流器
+# 3. 决策采样节流器（保留原有 5 类触发 + 新增影子信号触发）
 # ============================================================
 
 class DecisionSampler:
-    """按状态变化、时间段切换、接近门槛、定期心跳四类触发器节流落盘未开仓日志"""
+    """按状态变化、时间段切换、影子信号、接近门槛、定期心跳节流落盘未开仓日志"""
     def __init__(
         self,
         sample_interval_sec: float = 30.0,
@@ -230,6 +231,7 @@ class DecisionSampler:
         self.near_throttle_sec = near_throttle_sec
         self._last_periodic_ts: Dict[str, float] = {}
         self._last_near_ts: Dict[str, float] = {}
+        self._last_shadow_ts: Dict[str, float] = {}
         self._last_reason: Dict[str, str] = {}
         self._last_bucket: Dict[str, str] = {}
 
@@ -254,6 +256,14 @@ class DecisionSampler:
             self._last_periodic_ts[oid] = ts
             return "TAU_BUCKET"
 
+        # 正式交易被 halt/单场额度/冷却拦截，但纯模型+盘口达到入场条件时，独立节流记录影子信号
+        if (
+            dec.shadow_would_trade
+            and (ts - self._last_shadow_ts.get(oid, -1e9)) >= self.near_throttle_sec
+        ):
+            self._last_shadow_ts[oid] = ts
+            return "SHADOW_SIGNAL"
+
         if (
             dec.best_edge is not None
             and dec.best_edge >= dec.active_min_edge - self.near_edge_margin
@@ -270,7 +280,7 @@ class DecisionSampler:
 
 
 # ============================================================
-# 4. CSV 表头（兼容 outcome_review.py + 补齐全部诊断字段）
+# 4. CSV 表头（兼容 outcome_review.py + 末尾追加新观测字段）
 # ============================================================
 
 DECISION_FIELDS = [
@@ -283,6 +293,10 @@ DECISION_FIELDS = [
     "book_age_ms", "book_stale",
     "equity_at_signal", "market_trades_used_before",
     "kelly_full", "kelly_scaled", "target_risk_pct", "kelly_capped", "target_usdc",
+    # 新增：双边点差 + 纯模型盘口影子信号（用于观测被 Early/halt 截断的 0-300s 与 Mid 机会）
+    "up_spread", "down_spread",
+    "shadow_would_trade", "shadow_side", "shadow_ask", "shadow_edge",
+    "shadow_spread", "shadow_filter_reason",
 ]
 
 PAPER_ORDER_FIELDS = [
@@ -291,19 +305,15 @@ PAPER_ORDER_FIELDS = [
     "outcome_id", "underlying", "period", "side", "status", "reject_reason",
     "tau_bucket", "tau_sec", "strike", "ann_vol", "z_score", "fair_prob",
     "active_min_edge", "gamma_penalty_applied", "expected_edge", "eff_settle_fee",
-    # 仓位快照与成交后即时净值
     "equity_at_signal", "equity_after_fill", "market_trades_used_before",
     "kelly_full", "kelly_scaled", "target_risk_pct", "kelly_capped",
     "target_usdc", "actual_risk_pct",
-    # 信号时盘口 & 标的（保留旧字段别名兼容）
     "mark_px_signal", "sig_mark_px", "acc_twap_signal", "sig_acc_twap",
     "top_ask_signal", "sig_side_bid", "sig_side_ask", "sig_side_mid", "sig_side_spread", "sig_book_age_ms",
-    # 成交时盘口 & 标的 & 深度
     "exec_mark_px", "exec_side_bid", "exec_side_ask", "exec_side_mid", "exec_side_spread",
     "exec_book_age_ms", "exec_book_stale",
     "exec_top_ask_usdc", "exec_total_avail_usdc", "exec_depth_covers_target",
     "exec_levels_consumed", "exec_worst_fill_px", "exec_fill_ratio",
-    # 成交结果与滑点拆解
     "filled_shares", "fill_vwap", "cost_usdc",
     "slippage", "slip_vs_sig_mid", "slip_vs_exec_mid", "slip_vs_sig_ask",
     "slip_book_walk", "slip_latency_drift", "realized_edge",
@@ -314,22 +324,21 @@ SETTLE_FIELDS = [
     "outcome_id", "underlying", "period", "side",
     "tau_bucket", "tau_sec", "z_score", "ann_vol",
     "fair_prob", "active_min_edge", "gamma_penalty_applied",
-    # 结算距离与边界标的价格
     "strike", "mark_px_signal", "mark_px_entry", "mark_px_expiry",
     "entry_dist_bps", "expiry_dist_bps",
     "settled_twap", "twap_minus_strike", "twap_dist_bps", "signed_settle_margin_bps",
     "outcome_up", "won",
-    # 仓位快照与账务
     "equity_at_signal", "equity_after_fill", "market_trades_used_before",
     "kelly_full", "kelly_scaled", "target_risk_pct", "kelly_capped", "actual_risk_pct",
     "shares", "filled_shares", "top_ask_signal", "fill_vwap", "cost_usdc",
     "eff_settle_fee", "payout_usdc", "pnl_usdc", "equity_after",
-    # 信号与成交盘口及三段滑点
     "sig_side_bid", "sig_side_ask", "sig_side_mid",
     "exec_side_bid", "exec_side_ask", "exec_side_mid",
     "exec_book_age_ms", "exec_book_stale", "exec_levels_consumed", "exec_depth_covers_target",
     "slippage", "slip_vs_sig_mid", "slip_vs_exec_mid", "slip_vs_sig_ask",
     "slip_book_walk", "slip_latency_drift",
+    # 新增：60s TWAP 采样完整度
+    "twap_tick_count", "twap_max_gap_sec", "twap_has_pre_anchor",
 ]
 
 OPEN_POS_FIELDS = [
@@ -366,6 +375,8 @@ OUTCOME_FIELDS = [
     "run_id", "outcome_id", "underlying", "period", "expiry_utc",
     "strike", "settled_twap", "twap_minus_strike", "twap_dist_bps",
     "mark_px_expiry", "outcome_up", "had_filled_trade",
+    # 新增：60s TWAP 采样完整度
+    "twap_tick_count", "twap_max_gap_sec", "twap_has_pre_anchor",
 ]
 
 
@@ -406,6 +417,14 @@ def decision_to_row(run_id: str, market: OutcomeMarket, dec: EvaluationDecision,
         "target_risk_pct": fmt_opt(dec.target_risk_pct, 5),
         "kelly_capped": int(dec.kelly_capped) if dec.kelly_capped is not None else "",
         "target_usdc": fmt_opt(dec.target_usdc, 2),
+        "up_spread": fmt_opt(dec.up_spread, 5),
+        "down_spread": fmt_opt(dec.down_spread, 5),
+        "shadow_would_trade": int(dec.shadow_would_trade),
+        "shadow_side": dec.shadow_side,
+        "shadow_ask": fmt_opt(dec.shadow_ask, 5),
+        "shadow_edge": fmt_opt(dec.shadow_edge, 5),
+        "shadow_spread": fmt_opt(dec.shadow_spread, 5),
+        "shadow_filter_reason": dec.shadow_filter_reason,
     }
 
 
@@ -521,6 +540,7 @@ def build_settlement_row(
     payout: float,
     pnl: float,
     won: bool,
+    twap_quality: Optional[dict] = None,
 ) -> dict:
     strike = float(order_row["strike"])
     twap_minus_strike = settled_twap - strike
@@ -533,6 +553,7 @@ def build_settlement_row(
     entry_px = order_row["exec_mark_px"] if order_row["exec_mark_px"] != "" else None
     entry_dist_bps = calc_bps(float(entry_px), strike) if entry_px is not None else None
     expiry_dist_bps = calc_bps(mark_px_expiry, strike)
+    tq = twap_quality or {}
 
     return {
         "run_id": run_id,
@@ -596,6 +617,9 @@ def build_settlement_row(
         "slip_vs_sig_ask": order_row["slip_vs_sig_ask"],
         "slip_book_walk": order_row["slip_book_walk"],
         "slip_latency_drift": order_row["slip_latency_drift"],
+        "twap_tick_count": tq.get("twap_tick_count", ""),
+        "twap_max_gap_sec": tq.get("twap_max_gap_sec", ""),
+        "twap_has_pre_anchor": tq.get("twap_has_pre_anchor", ""),
     }
 
 
@@ -619,7 +643,6 @@ def write_summary_and_metadata(
     code_ver = get_code_version_info()
     cfg_hash = calc_config_hash({"strategy_config": cfg_dict, "exec_params": exec_params})
 
-    # 顶层保留 initial_equity 等 outcome_review.py 依赖字段 + 完整运行元数据
     payload = {
         "run_id": run_id,
         "mode": mode,
@@ -659,7 +682,7 @@ def write_summary_and_metadata(
 
 
 # ============================================================
-# 5. 实时模拟盘（经由共享采集层同步写 SQLite 磁带 + 优雅退出）
+# 5. 实时模拟盘（共享采集写磁带 + 影子信号 + TWAP质量 + 账务自检）
 # ============================================================
 
 async def run_paper_trading(
@@ -685,7 +708,6 @@ async def run_paper_trading(
     run_id = make_run_id("paper", underlying, period)
     out_dir = resolve_output_dir(out_dir_arg, out_root_arg, run_id, subdir_by_run_id)
 
-    # 同时保留 outcome_review.py 所需文件 + 新增审计文件 + 同 schema SQLite 磁带
     order_logger = LiveCSVLogger(out_dir / "paper_orders.csv", PAPER_ORDER_FIELDS)
     settle_logger = LiveCSVLogger(out_dir / "paper_settlements.csv", SETTLE_FIELDS)
     decision_logger = LiveCSVLogger(out_dir / "decisions.csv", DECISION_FIELDS)
@@ -715,11 +737,11 @@ async def run_paper_trading(
     open_positions: List[dict] = []
     settled_records: List[dict] = []
     decision_counts: Dict[str, int] = {}
+    shadow_signal_counts_by_tau: Dict[str, int] = {}
     order_status_counts: Dict[str, int] = {}
     reject_cooldown_until: Dict[str, float] = {}
     pending_order_tasks: set[asyncio.Task] = set()
 
-    # 注册优雅 SIGINT 处理器：第一次 Ctrl+C 设标志位，避免在途延迟下单任务被直接强杀
     prev_sigint_handler = signal.getsignal(signal.SIGINT)
 
     def _handle_sigint(signum, frame):
@@ -852,6 +874,7 @@ async def run_paper_trading(
             twap = compute_strict_twap(mark_history, m.expiry_ts - 60.0, m.expiry_ts)
             if twap is None:
                 continue
+            twap_q = compute_twap_quality(mark_history, m.expiry_ts - 60.0, m.expiry_ts)
 
             pre_exp = [px for t, px in mark_history if t < m.expiry_ts]
             mark_exp = pre_exp[-1] if pre_exp else None
@@ -871,6 +894,7 @@ async def run_paper_trading(
                 "mark_px_expiry": fmt_opt(mark_exp, 4),
                 "outcome_up": outcome_up,
                 "had_filled_trade": int(oid in traded_market_ids),
+                **twap_q,
             })
 
             remaining = []
@@ -883,18 +907,19 @@ async def run_paper_trading(
                 payout = orow["filled_shares"] * (1.0 - pos["eff_settle_fee"]) if won else 0.0
                 pnl = payout - float(orow["cost_usdc"])
 
-                # 结算只加 payout_usdc，不再重复扣减 cost_usdc
                 eq_after_payout, peak_after_payout, _ = bookkeeper.apply_payout(payout)
                 strat.sync_drawdown_state(eq_after_payout, peak_after_payout, ts=now)
 
                 srow = build_settlement_row(
-                    run_id, orow, now, twap, mark_exp, outcome_up, eq_after_payout, payout, pnl, won
+                    run_id, orow, now, twap, mark_exp, outcome_up, eq_after_payout, payout, pnl, won,
+                    twap_quality=twap_q,
                 )
                 settle_logger.append(srow)
                 settled_records.append(srow)
                 print(
                     f"[Settle] {orow['order_id']} #{oid} | TWAP={twap:.2f} vs Strike={m.strike:.2f} "
-                    f"(Margin={srow['signed_settle_margin_bps']}bps) -> {'WIN' if won else 'LOSS'} | "
+                    f"(Margin={srow['signed_settle_margin_bps']}bps, Ticks={twap_q['twap_tick_count']}, "
+                    f"MaxGap={twap_q['twap_max_gap_sec']}s) -> {'WIN' if won else 'LOSS'} | "
                     f"Payout={payout:.2f} | PnL={pnl:+.2f} | Eq={eq_after_payout:.2f}"
                 )
             open_positions[:] = remaining
@@ -951,13 +976,11 @@ async def run_paper_trading(
     def handle_book(ev: BookEvent):
         nonlocal order_seq
         oid = ev.outcome_id
-        # 与现码一致：REST 补快照仅刷新内存盘口，不直接触发下单评估
         if ev.source == "rest":
             latest_books[oid] = (ev.bids, ev.asks, ev.recv_ts)
             return
 
         t_now = ev.recv_ts
-        # 保留既有 paper 内存盘口时间约定：有交易所时间时取 min(exchange_ts, recv_ts)
         book_ts = min(ev.exchange_ts, t_now) if ev.exchange_ts is not None else t_now
         latest_books[oid] = (ev.bids, ev.asks, book_ts)
 
@@ -983,6 +1006,9 @@ async def run_paper_trading(
         if trig is not None:
             decision_logger.append(decision_to_row(run_id, market, dec, trig))
             decision_counts[dec.filter_reason] = decision_counts.get(dec.filter_reason, 0) + 1
+            if trig == "SHADOW_SIGNAL":
+                tb = tau_bucket_name(dec.tau_sec)
+                shadow_signal_counts_by_tau[tb] = shadow_signal_counts_by_tau.get(tb, 0) + 1
 
         if dec.should_trade:
             order_seq += 1
@@ -996,7 +1022,7 @@ async def run_paper_trading(
         check_settlements()
 
     def handle_disconnect(exc: Exception):
-        print(f"[Paper] WS 异常 ({exc})，3 秒后重连...")
+        print(f"[Paper] WS 异常 ({exc})，准备重连...")
 
     feed = LiveMarketFeed(
         network=network,
@@ -1007,6 +1033,7 @@ async def run_paper_trading(
         ping_interval_sec=25.0,
         recv_timeout_sec=1.0,
         reconnect_delay_sec=3.0,
+        expired_reconnect_delay_sec=0.5,
         tape_writer=tape_writer,
         auto_settle_tape=True,
         fetch_markets_fn=fetch_outcome_markets,
@@ -1038,7 +1065,6 @@ async def run_paper_trading(
         except Exception:
             pass
 
-        # 1) 先等待所有在途延迟下单任务写完订单
         if pending_order_tasks:
             drain_timeout = max(5.0, latency_ms / 1000.0 + 3.0)
             print(f"[Paper] 正在等待 {len(pending_order_tasks)} 笔在途延迟单完成写入...")
@@ -1050,15 +1076,15 @@ async def run_paper_trading(
             except asyncio.TimeoutError:
                 print(f"[Paper] 警告: 等待在途延迟单超时 ({drain_timeout:.1f}s)，继续执行结算收尾。")
 
-        # 2) 再做一次到期结算，并同步回写 SQLite 磁带结算结果
         check_settlements()
         tape_writer.settle_expired_markets(compute_strict_twap)
         tape_writer.close()
 
-        # 3) 将仍未到期或 TWAP 尚未出来的持仓写入 paper_open_positions.csv
         end_ts = time.time()
         open_rows = dump_open_positions(end_ts)
         open_cost_usdc = round(sum(float(r["cost_usdc"]) for r in open_rows), 4)
+        filled_count = int(order_status_counts.get("FILLED", 0))
+        bookkeeping_consistent = (filled_count == len(settled_records) + len(open_rows))
 
         shadow_metrics = compute_settlement_shadow_equity(
             cfg.initial_equity,
@@ -1066,7 +1092,9 @@ async def run_paper_trading(
         )
         extra_metrics = {
             "settled_markets_total": len(settled_market_ids),
+            "filled_orders_total": filled_count,
             "settled_trades": len(settled_records),
+            "bookkeeping_consistent": bookkeeping_consistent,
             "win_rate_pct": round(
                 sum(r["won"] for r in settled_records) / len(settled_records) * 100.0, 2
             ) if settled_records else 0.0,
@@ -1074,6 +1102,7 @@ async def run_paper_trading(
             "open_positions_cost_usdc": open_cost_usdc,
             "order_status_breakdown": order_status_counts,
             "decision_sample_breakdown": decision_counts,
+            "shadow_signal_counts_by_tau": shadow_signal_counts_by_tau,
             "halted_by_drawdown": strat.halted,
             **strat.halt_snapshot(),
             **shadow_metrics,
@@ -1099,7 +1128,8 @@ async def run_paper_trading(
         outcome_logger.close()
         print(
             f"[Paper] 退出收尾完成 | 目录: {out_dir.resolve()} | "
-            f"已结算 {len(settled_records)} 笔 | 未平仓 {len(open_rows)} 笔 (已写入 paper_open_positions.csv)"
+            f"成交 {filled_count} 笔 = 已结算 {len(settled_records)} + 未平仓 {len(open_rows)} "
+            f"(账务一致={bookkeeping_consistent})"
         )
 
 
@@ -1181,7 +1211,6 @@ def run_unified_replay_backtest(
     run_id = make_run_id("backtest", u_tag, p_tag)
     out_dir = resolve_output_dir(out_dir_arg, out_root_arg, run_id, subdir_by_run_id)
 
-    # 兼容 outcome_review.py 的四份文件 + 新增审计文件
     trades_logger = LiveCSVLogger(out_dir / "bt_trades.csv", SETTLE_FIELDS)
     rejected_logger = LiveCSVLogger(out_dir / "bt_rejected.csv", BT_REJECTED_FIELDS)
     calib_logger = LiveCSVLogger(out_dir / "bt_calibration.csv", BT_CALIBRATION_FIELDS)
@@ -1201,6 +1230,7 @@ def run_unified_replay_backtest(
 
     settled_records: List[dict] = []
     decision_counts: Dict[str, int] = {}
+    shadow_signal_counts_by_tau: Dict[str, int] = {}
     order_status_counts: Dict[str, int] = {}
     calib_count = 0
 
@@ -1234,6 +1264,7 @@ def run_unified_replay_backtest(
             book_ts_arr = np.array([b[0] for b in book_rows], dtype=float)
             pre_exp_marks = [px for t, px in mark_rows if t < m.expiry_ts]
             mark_px_expiry = pre_exp_marks[-1] if pre_exp_marks else None
+            twap_q = compute_twap_quality(mark_rows, m.expiry_ts - 60.0, m.expiry_ts)
 
             twap_start = m.expiry_ts - 60.0
             mark_idx = 0
@@ -1259,7 +1290,6 @@ def run_unified_replay_backtest(
                 tau_sec = m.expiry_ts - bts
                 acc_twap = compute_strict_twap(twap_buffer, twap_start, bts) if bts > twap_start else None
 
-                # 兼容 bt_calibration.csv 采样
                 if b_idx % 5 == 0 and 10.0 <= tau_sec <= 860.0:
                     p_t, p_n, z_val = strat.fair_prob_up_twap(latest_mark_px, m.strike, tau_sec, ann_vol, acc_twap)
                     calib_logger.append({
@@ -1298,6 +1328,9 @@ def run_unified_replay_backtest(
                 if trig is not None:
                     decision_logger.append(decision_to_row(run_id, m, dec, trig))
                     decision_counts[dec.filter_reason] = decision_counts.get(dec.filter_reason, 0) + 1
+                    if trig == "SHADOW_SIGNAL":
+                        tb = tau_bucket_name(dec.tau_sec)
+                        shadow_signal_counts_by_tau[tb] = shadow_signal_counts_by_tau.get(tb, 0) + 1
 
                 if not dec.should_trade:
                     continue
@@ -1394,7 +1427,6 @@ def run_unified_replay_backtest(
                     reject_cooldown_ts = exec_target_ts + REJECT_COOLDOWN_SEC
                     continue
 
-                # 成交立即扣减本金、刷新峰值与最大回撤，且只有 FILLED 才占用单场额度
                 eq_after_fill, peak_after_fill, _ = bookkeeper.apply_fill(fill.cost_usdc)
                 strat.sync_drawdown_state(eq_after_fill, peak_after_fill, ts=exec_target_ts)
 
@@ -1421,6 +1453,7 @@ def run_unified_replay_backtest(
                 "mark_px_expiry": fmt_opt(mark_px_expiry, 4),
                 "outcome_up": outcome_up,
                 "had_filled_trade": int(bool(filled_orders_this_market)),
+                **twap_q,
             })
 
             for orow, eff_fee in filled_orders_this_market:
@@ -1428,13 +1461,12 @@ def run_unified_replay_backtest(
                 payout = orow["filled_shares"] * (1.0 - eff_fee) if won else 0.0
                 pnl = payout - float(orow["cost_usdc"])
 
-                # 结算只加 payout_usdc，不再重复扣除 cost_usdc
                 eq_after_payout, peak_after_payout, _ = bookkeeper.apply_payout(payout)
                 strat.sync_drawdown_state(eq_after_payout, peak_after_payout, ts=m.expiry_ts)
 
                 srow = build_settlement_row(
                     run_id, orow, m.expiry_ts, settled_twap, mark_px_expiry, outcome_up,
-                    eq_after_payout, payout, pnl, won,
+                    eq_after_payout, payout, pnl, won, twap_quality=twap_q,
                 )
                 trades_logger.append(srow)
                 settled_records.append(srow)
@@ -1447,19 +1479,23 @@ def run_unified_replay_backtest(
         outcome_logger.close()
 
     end_ts = time.time()
+    filled_count = int(order_status_counts.get("FILLED", 0))
     shadow_metrics = compute_settlement_shadow_equity(
         cfg.initial_equity,
         [float(r["equity_after"]) for r in settled_records],
     )
     extra_metrics = {
         "markets_replayed": len(m_rows),
+        "filled_orders_total": filled_count,
         "settled_trades": len(settled_records),
+        "bookkeeping_consistent": (filled_count == len(settled_records)),
         "calibration_samples": calib_count,
         "win_rate_pct": round(
             sum(r["won"] for r in settled_records) / len(settled_records) * 100.0, 2
         ) if settled_records else 0.0,
         "order_status_breakdown": order_status_counts,
         "decision_sample_breakdown": decision_counts,
+        "shadow_signal_counts_by_tau": shadow_signal_counts_by_tau,
         "halted_by_drawdown": strat.halted,
         **strat.halt_snapshot(),
         **shadow_metrics,
@@ -1487,8 +1523,10 @@ def run_unified_replay_backtest(
         "return_pct": summary["return_pct"],
         "max_drawdown_pct": summary["max_drawdown_pct"],
         "settled_trades": summary["settled_trades"],
+        "bookkeeping_consistent": summary["bookkeeping_consistent"],
         "win_rate_pct": summary["win_rate_pct"],
         "order_status_breakdown": summary["order_status_breakdown"],
+        "shadow_signal_counts_by_tau": summary["shadow_signal_counts_by_tau"],
     }, ensure_ascii=False, indent=2))
     return True, summary
 
@@ -1534,6 +1572,12 @@ def main():
         p.add_argument("--equity", type=float, default=1000.0)
         p.add_argument("--latency-ms", type=int, default=300)
         p.add_argument("--max-slippage", type=float, default=0.008)
+        p.add_argument(
+            "--max-entry-spread",
+            type=float,
+            default=None,
+            help="可选买卖价差上限（默认不限制，供多日磁带离线对照验证宽点差影响）",
+        )
         p.add_argument("--stale-book-ms", type=float, default=5000.0, help="盘口超过该毫秒未更新标为过期")
         p.add_argument(
             "--settlement-fee",
@@ -1565,7 +1609,11 @@ def main():
     add_common_args(p_exp, default_out_dir="bt_exports")
 
     args = parser.parse_args()
-    cfg = StrategyConfig(initial_equity=args.equity, settlement_fee_rate=args.settlement_fee)
+    cfg = StrategyConfig(
+        initial_equity=args.equity,
+        settlement_fee_rate=args.settlement_fee,
+        max_entry_spread=args.max_entry_spread,
+    )
 
     if args.cmd == "paper":
         asyncio.run(
