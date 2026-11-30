@@ -1185,6 +1185,56 @@ def validate_replay_db(db_path: str) -> Tuple[Optional[sqlite3.Connection], List
     return conn, m_rows
 
 
+def _load_market_book_rows(
+    conn: sqlite3.Connection,
+    outcome_id: str,
+    expiry_ts: float,
+    book_cols: set[str],
+    book_time_basis: str = "auto",
+) -> Tuple[List[Tuple[float, float, str, str, str]], str]:
+    """
+    加载单场次盘口快照并统一返回:
+        [(event_ts, book_ts_for_age, bids_json, asks_json, source), ...], basis_used
+    - 优先用 recv_ts 与 mark_ticks.ts (本机接收时间) 对齐，消除 exchange_ts 约 400ms 错位造成的回测失真；
+    - 保留与实时纸面一致的 book_ts = min(exchange_ts, recv_ts) 用于盘口年龄与过期判断；
+    - 对不含 recv_ts / exchange_ts / source 列的旧 SQLite 自动平滑降级到 ts。
+    """
+    has_recv = "recv_ts" in book_cols
+    has_exch = "exchange_ts" in book_cols
+    has_src = "source" in book_cols
+
+    sel_recv = "recv_ts" if has_recv else "NULL AS recv_ts"
+    sel_exch = "exchange_ts" if has_exch else "NULL AS exchange_ts"
+    sel_src = "source" if has_src else "'ws' AS source"
+
+    raw_rows = conn.execute(
+        f"SELECT ts, {sel_recv}, {sel_exch}, bids_json, asks_json, {sel_src} "
+        f"FROM book_snapshots WHERE outcome_id = ? ORDER BY id ASC",
+        (outcome_id,),
+    ).fetchall()
+
+    use_recv = (book_time_basis == "recv_ts") or (
+        book_time_basis == "auto" and has_recv and any(r[1] is not None for r in raw_rows)
+    )
+    basis_used = "recv_ts" if (use_recv and has_recv) else "ts"
+
+    normalized: List[Tuple[float, float, str, str, str]] = []
+    for raw_ts, recv_ts, exch_ts, bids_s, asks_s, src in raw_rows:
+        src_str = str(src or "ws").lower()
+        event_ts = float(recv_ts) if (basis_used == "recv_ts" and recv_ts is not None) else float(raw_ts)
+        if event_ts > expiry_ts:
+            continue
+        if basis_used == "recv_ts" and src_str == "ws":
+            ex_ref = float(exch_ts) if exch_ts is not None else float(raw_ts)
+            book_ts = min(ex_ref, event_ts)
+        else:
+            book_ts = event_ts
+        normalized.append((event_ts, book_ts, bids_s, asks_s, src_str))
+
+    normalized.sort(key=lambda x: x[0])
+    return normalized, basis_used
+
+
 def run_unified_replay_backtest(
     db_path: str,
     cfg: StrategyConfig,
@@ -1197,6 +1247,7 @@ def run_unified_replay_backtest(
     out_root_arg: str,
     subdir_by_run_id: bool,
     network: str = "mainnet",
+    book_time_basis: str = "auto",
 ) -> Tuple[bool, Optional[dict]]:
     start_ts = time.time()
     conn, m_rows = validate_replay_db(db_path)
@@ -1234,6 +1285,9 @@ def run_unified_replay_backtest(
     order_status_counts: Dict[str, int] = {}
     calib_count = 0
 
+    book_cols = {r[1] for r in conn.execute("PRAGMA table_info(book_snapshots)").fetchall()}
+    bases_used: set[str] = set()
+
     try:
         for row in m_rows:
             m = OutcomeMarket(
@@ -1253,10 +1307,10 @@ def run_unified_replay_backtest(
                 "SELECT ts, mark_px FROM mark_ticks WHERE underlying = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
                 (m.underlying, m.expiry_ts - 1800.0, m.expiry_ts),
             ).fetchall()
-            book_rows = conn.execute(
-                "SELECT ts, bids_json, asks_json FROM book_snapshots WHERE outcome_id = ? AND ts <= ? ORDER BY ts ASC",
-                (m.outcome_id, m.expiry_ts),
-            ).fetchall()
+            book_rows, basis_used = _load_market_book_rows(
+                conn, m.outcome_id, m.expiry_ts, book_cols, book_time_basis=book_time_basis
+            )
+            bases_used.add(basis_used)
             if not mark_rows or not book_rows:
                 continue
 
@@ -1275,7 +1329,7 @@ def run_unified_replay_backtest(
             reject_cooldown_ts = -1e9
             in_flight_until_ts = -1e9
 
-            for b_idx, (bts, bids_s, asks_s) in enumerate(book_rows):
+            for b_idx, (bts, book_ts_age, bids_s, asks_s, book_src) in enumerate(book_rows):
                 while mark_idx < len(mark_rows) and mark_rows[mark_idx][0] <= bts:
                     mts, mpx = mark_rows[mark_idx]
                     latest_mark_px = mpx
@@ -1284,7 +1338,8 @@ def run_unified_replay_backtest(
                         twap_buffer.append((mts, mpx))
                     mark_idx += 1
 
-                if latest_mark_px is None:
+                # 与实时纸面一致：REST 补快照仅刷新盘口池，不直接触发策略下单
+                if book_src == "rest" or latest_mark_px is None:
                     continue
 
                 tau_sec = m.expiry_ts - bts
@@ -1317,7 +1372,7 @@ def run_unified_replay_backtest(
                     strat.in_flight_markets.discard(m.outcome_id)
 
                 dec = strat.evaluate_with_audit(
-                    m, bts, latest_mark_px, ann_vol, yes_bids, yes_asks, bts,
+                    m, bts, latest_mark_px, ann_vol, yes_bids, yes_asks, book_ts_age,
                     acc_twap, bookkeeper.equity, bookkeeper.peak_equity,
                 )
                 if dec.should_trade and bts < reject_cooldown_ts:
@@ -1342,14 +1397,14 @@ def run_unified_replay_backtest(
                 in_flight_until_ts = exec_target_ts
 
                 exec_book_idx = max(0, int(np.searchsorted(book_ts_arr, exec_target_ts, side="right")) - 1)
-                exec_book_ts, exec_bids_s, exec_asks_s = book_rows[exec_book_idx]
+                _exec_ev_ts, exec_book_ts_age, exec_bids_s, exec_asks_s, _exec_src = book_rows[exec_book_idx]
                 exec_bids = json.loads(exec_bids_s)
                 exec_asks = json.loads(exec_asks_s)
                 exec_q = extract_side_quote(dec.side, exec_bids, exec_asks)
 
                 exec_mark_idx = max(0, int(np.searchsorted(mark_ts_arr, exec_target_ts, side="right")) - 1)
                 exec_mark_px = mark_rows[exec_mark_idx][1]
-                exec_book_age_ms = max(0.0, (exec_target_ts - exec_book_ts) * 1000.0)
+                exec_book_age_ms = max(0.0, (exec_target_ts - exec_book_ts_age) * 1000.0)
                 exec_book_stale = exec_book_age_ms > stale_book_ms
 
                 def log_bt_reject(reason: str, fill_obj: Optional[DetailedFill] = None):
@@ -1500,12 +1555,15 @@ def run_unified_replay_backtest(
         **strat.halt_snapshot(),
         **shadow_metrics,
     }
+    basis_summary = sorted(bases_used)[0] if len(bases_used) == 1 else ("mixed" if bases_used else "none")
     exec_params = {
         "latency_ms": latency_ms,
         "max_slippage": max_slippage,
         "stale_book_ms": stale_book_ms,
         "decision_sample_sec": decision_sample_sec,
         "near_edge_margin": near_edge_margin,
+        "book_time_basis_requested": book_time_basis,
+        "book_time_basis_used": basis_summary,
     }
     summary = write_summary_and_metadata(
         out_dir, "bt_summary.json", run_id, "export-backtest", network, u_tag, p_tag,
@@ -1515,7 +1573,7 @@ def run_unified_replay_backtest(
 
     print(
         f"\n[ExportBT] 回放完成 | RunID={run_id} | Bookkeeping={bookkeeper.source} | "
-        f"输出目录: {out_dir.resolve()}"
+        f"BookTimeBasis={basis_summary} | 输出目录: {out_dir.resolve()}"
     )
     print(json.dumps({
         "initial_equity": summary["initial_equity"],
@@ -1525,6 +1583,7 @@ def run_unified_replay_backtest(
         "settled_trades": summary["settled_trades"],
         "bookkeeping_consistent": summary["bookkeeping_consistent"],
         "win_rate_pct": summary["win_rate_pct"],
+        "book_time_basis_used": basis_summary,
         "order_status_breakdown": summary["order_status_breakdown"],
         "shadow_signal_counts_by_tau": summary["shadow_signal_counts_by_tau"],
     }, ensure_ascii=False, indent=2))
@@ -1543,6 +1602,7 @@ def export_replay_backtest(
     out_root_arg: str,
     subdir_by_run_id: bool,
     network: str = "mainnet",
+    book_time_basis: str = "auto",
 ) -> bool:
     ok, _ = run_unified_replay_backtest(
         db_path=db_path,
@@ -1556,6 +1616,7 @@ def export_replay_backtest(
         out_root_arg=out_root_arg,
         subdir_by_run_id=subdir_by_run_id,
         network=network,
+        book_time_basis=book_time_basis,
     )
     return ok
 
@@ -1606,6 +1667,12 @@ def main():
     p_exp = sub.add_parser("export-backtest", help="回放 SQLite 并导出兼容复盘与全链路诊断日志")
     p_exp.add_argument("--db", default="hip4_replay.sqlite")
     p_exp.add_argument("--network", choices=["mainnet", "testnet"], default="mainnet")
+    p_exp.add_argument(
+        "--book-time-basis",
+        choices=["auto", "recv_ts", "ts"],
+        default="auto",
+        help="回放盘口时间基准（默认 auto：优先用 recv_ts 对齐 mark_ticks.ts）",
+    )
     add_common_args(p_exp, default_out_dir="bt_exports")
 
     args = parser.parse_args()
@@ -1647,6 +1714,7 @@ def main():
             out_root_arg=args.out_root,
             subdir_by_run_id=args.subdir_by_run_id,
             network=args.network,
+            book_time_basis=args.book_time_basis,
         )
         if not ok:
             sys.exit(1)
