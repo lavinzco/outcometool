@@ -91,9 +91,16 @@ class StrategyConfig:
 # 2. HyperCore HIP-4 元数据与订单簿解析器
 # ============================================================
 
+# Outcome 前端使用的市场查询。HIP-4 outcomeMeta 本身没有 template:binaryPrice 的周期字段。
+# 已核对：POST 这个地址，body {"outcome_ids":[...]}，返回 metadata.period / metadata.category。
 OUTCOME_MARKET_LOOKUP_URL = "https://o1.outcome.xyz/api/v1/markets/lookup"
 
+# outcome id -> metadata.period。None 表示查询成功但没有周期，避免每个轮询都再打一次。
 _outcome_period_cache: Dict[str, Optional[str]] = {}
+
+# [Markets] 空结果日志降噪：相同状态 300s 内只打一次，一旦发现活跃盘口立即重置
+_EMPTY_MARKETS_WARN_THROTTLE_SEC = 300.0
+_last_empty_markets_warn: Dict[Tuple[str, str], Tuple[str, float]] = {}
 
 
 def parse_outcome_description(desc: str) -> Dict[str, str]:
@@ -122,7 +129,10 @@ def parse_utc_expiry(expiry_str: str) -> Optional[float]:
 
 
 def _price_binary_terms(item: dict, desc_meta: Dict[str, str]) -> Optional[Tuple[str, str, str]]:
-    """返回 (标的, 行权价文本, 到期文本)。不是二元价格盘则返回 None。"""
+    """返回 (标的, 行权价文本, 到期文本)。不是二元价格盘则返回 None。
+
+    priceTouch / scalarPrice / priceBucket 不在这里面。
+    """
     if desc_meta.get("class") == "priceBinary":
         return (
             desc_meta.get("underlying", ""),
@@ -139,7 +149,12 @@ def _price_binary_terms(item: dict, desc_meta: Dict[str, str]) -> Optional[Tuple
 
 
 def contract_period(desc_meta: Dict[str, str], outcome_id: str, period_by_outcome_id: Optional[Dict[str, str]]) -> str:
-    """合约周期。不读取 seconds。"""
+    """合约周期。不读取 seconds。
+
+    描述里的 period: 是 HIP-4 重复盘的周期（如 15m、1d），有它就用它。
+    template:binaryPrice 没有这个字段。周期只来自 Outcome lookup 的 metadata.period
+    （实盘 BTC 盘是 15m）。seconds 在 binaryPrice 模板里是结算 TWAP 的秒数。
+    """
     explicit = (desc_meta.get("period") or "").strip()
     if explicit:
         return explicit
@@ -222,6 +237,7 @@ def select_outcome_markets(
 
 
 def _template_binary_ids_for_lookup(outcomes: List[dict], underlying: Optional[str]) -> List[int]:
+    """没有 period: 的 template:binaryPrice，才需要向 Outcome 查 metadata.period。"""
     want = underlying.upper() if underlying else ""
     ids: List[int] = []
     for item in outcomes:
@@ -240,6 +256,11 @@ def _template_binary_ids_for_lookup(outcomes: List[dict], underlying: Optional[s
 
 
 def lookup_outcome_periods(outcome_ids: List[int], timeout: float = 12.0) -> Dict[str, Optional[str]]:
+    """向 Outcome lookup 取 metadata.period。
+
+    返回的值是周期字符串，或 None（这条盘在响应里，但没有 period）。
+    响应里没有的 id 不会出现在结果里。不读取描述中的 seconds。
+    """
     found: Dict[str, Optional[str]] = {}
     if not outcome_ids:
         return found
@@ -282,7 +303,10 @@ def fetch_outcome_markets(
     only_active: bool = True,
     now_ts: Optional[float] = None,
 ) -> List[OutcomeMarket]:
-    """拉取 outcomeMeta，并按标的和合约周期筛选二元价格盘。"""
+    """拉取 outcomeMeta，并按标的和合约周期筛选二元价格盘。
+
+    默认周期仍是 15m。template:binaryPrice 的 seconds 不参与周期判断。
+    """
     url = ENDPOINTS[network]["rest"]
     resp = requests.post(url, json={"type": "outcomeMeta"}, timeout=12)
     resp.raise_for_status()
@@ -331,7 +355,11 @@ def fetch_outcome_markets(
     )
     if lookup_error:
         print(f"[Markets] Outcome metadata.period 查询失败，未标注周期的盘口没有入选：{lookup_error}")
-    if (period or "").strip() and not results:
+
+    warn_key = ((underlying or "*").upper(), (period or "").strip().lower())
+    if results:
+        _last_empty_markets_warn.pop(warn_key, None)
+    elif (period or "").strip():
         seen = select_outcome_markets(
             outcomes,
             period="",
@@ -346,12 +374,20 @@ def fetch_outcome_markets(
             label = market.period or "(无 period)"
             counts[label] = counts.get(label, 0) + 1
         count_text = ", ".join(f"{key}={counts[key]}" for key in sorted(counts)) or "无"
-        print(
-            f"[Markets] 没有匹配 underlying={underlying or '*'} period={period} 的活跃二元价格盘。"
-            f" 已识别周期: {count_text}。"
-            " template:binaryPrice 的 seconds 是结算 TWAP 秒数，不用作合约周期；"
-            " 没有 period: 时只采用 Outcome metadata.period。"
+        prev = _last_empty_markets_warn.get(warn_key)
+        should_log = (
+            prev is None
+            or prev[0] != count_text
+            or (now_ts - prev[1]) >= _EMPTY_MARKETS_WARN_THROTTLE_SEC
         )
+        if should_log:
+            _last_empty_markets_warn[warn_key] = (count_text, now_ts)
+            print(
+                f"[Markets] 没有匹配 underlying={underlying or '*'} period={period} 的活跃二元价格盘。"
+                f" 已识别周期: {count_text}。"
+                " template:binaryPrice 的 seconds 是结算 TWAP 秒数，不用作合约周期；"
+                " 没有 period: 时只采用 Outcome metadata.period。"
+            )
     return results
 
 
@@ -1191,6 +1227,7 @@ def run_replay_backtest(
     out_root: str = "",
     subdir_by_run_id: bool = False,
     network: str = "mainnet",
+    book_time_basis: str = "auto",
 ) -> Optional[dict]:
     """与 outcome_paper_export.py export-backtest 共用同一条回放、撮合与账本路径。"""
     from outcome_paper_export import run_unified_replay_backtest
@@ -1207,6 +1244,7 @@ def run_replay_backtest(
         out_root_arg=out_root,
         subdir_by_run_id=subdir_by_run_id,
         network=network,
+        book_time_basis=book_time_basis,
     )
     return summary if ok else None
 
@@ -1268,6 +1306,12 @@ def main():
     p_bt.add_argument("--settlement-fee", type=float, default=0.0007)
     p_bt.add_argument("--decision-sample-sec", type=float, default=30.0)
     p_bt.add_argument("--near-edge-margin", type=float, default=0.015)
+    p_bt.add_argument(
+        "--book-time-basis",
+        choices=["auto", "recv_ts", "ts"],
+        default="auto",
+        help="回放盘口时间基准（默认 auto：优先用 recv_ts 对齐 mark_ticks.ts）",
+    )
     p_bt.add_argument("--out-dir", default="bt_exports")
     p_bt.add_argument("--out-root", default="")
     p_bt.add_argument("--subdir-by-run-id", action="store_true")
@@ -1295,6 +1339,7 @@ def main():
             out_root=args.out_root,
             subdir_by_run_id=args.subdir_by_run_id,
             network=args.network,
+            book_time_basis=args.book_time_basis,
         )
         if summary is None:
             sys.exit(1)
